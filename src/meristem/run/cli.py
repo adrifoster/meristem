@@ -307,8 +307,8 @@ def cmd_submit(args: argparse.Namespace) -> int:
     Returns:
         int: 0 on success
     """
-    run = ModelRun.load(Path(args.root))
-    _print_job_id("Submitted", run.submit(dry_run=args.dry_run))
+    with ModelRun.update(Path(args.root)) as run:
+        _print_job_id("Submitted", run.submit(dry_run=args.dry_run))
     return 0
 
 
@@ -321,10 +321,10 @@ def cmd_record_cime_jobs(args: argparse.Namespace) -> int:
     Returns:
         int: 0 on success
     """
-    run = ModelRun.load(Path(args.root))
-    run.record_cime_jobs(
-        args.stage, args.job_ids, attempt=args.attempt, submit_log=args.submit_log
-    )
+    with ModelRun.update(Path(args.root)) as run:
+        run.record_cime_jobs(
+            args.stage, args.job_ids, attempt=args.attempt, submit_log=args.submit_log
+        )
     return 0
 
 
@@ -337,13 +337,13 @@ def cmd_submit_advance(args: argparse.Namespace) -> int:
     Returns:
         int: 0 on success
     """
-    run = ModelRun.load(Path(args.root))
-    _print_job_id(
-        "Advance job submitted",
-        run.submit_advance(
-            args.stage, args.cime_job_id, dry_run=args.dry_run, attempt=args.attempt
-        ),
-    )
+    with ModelRun.update(Path(args.root)) as run:
+        _print_job_id(
+            "Advance job submitted",
+            run.submit_advance(
+                args.stage, args.cime_job_id, dry_run=args.dry_run, attempt=args.attempt
+            ),
+        )
     return 0
 
 
@@ -356,11 +356,11 @@ def cmd_submit_fail(args: argparse.Namespace) -> int:
     Returns:
         int: 0 on success
     """
-    run = ModelRun.load(Path(args.root))
-    job_ids = run.submit_fail(
-        args.stage, args.cime_job_id, dry_run=args.dry_run, attempt=args.attempt
-    )
-    print("\n".join(f"Fail job submitted: {job_id}" for job_id in job_ids))
+    with ModelRun.update(Path(args.root)) as run:
+        job_ids = run.submit_fail(
+            args.stage, args.cime_job_id, dry_run=args.dry_run, attempt=args.attempt
+        )
+        print("\n".join(f"Fail job submitted: {job_id}" for job_id in job_ids))
     return 0
 
 
@@ -373,11 +373,11 @@ def cmd_advance(args: argparse.Namespace) -> int:
     Returns:
         int: 0 on success
     """
-    run = ModelRun.load(Path(args.root))
-    _print_job_id(
-        "Next stage submitted",
-        run.advance(args.stage, dry_run=args.dry_run, attempt=args.attempt),
-    )
+    with ModelRun.update(Path(args.root)) as run:
+        _print_job_id(
+            "Next stage submitted",
+            run.advance(args.stage, dry_run=args.dry_run, attempt=args.attempt),
+        )
     return 0
 
 
@@ -390,8 +390,8 @@ def cmd_fail(args: argparse.Namespace) -> int:
     Returns:
         int: 0 on success
     """
-    run = ModelRun.load(Path(args.root))
-    run.fail(args.stage, attempt=args.attempt)
+    with ModelRun.update(Path(args.root)) as run:
+        run.fail(args.stage, attempt=args.attempt)
     return 0
 
 
@@ -404,16 +404,16 @@ def cmd_retry(args: argparse.Namespace) -> int:
     Returns:
         int: 0 on success
     """
-    run = ModelRun.load(Path(args.root))
-    _print_job_id(
-        "Resubmitted",
-        run.retry(
-            args.stage,
-            dry_run=args.dry_run,
-            skip_script=args.skip_script,
-            lost=args.lost,
-        ),
-    )
+    with ModelRun.update(Path(args.root)) as run:
+        _print_job_id(
+            "Resubmitted",
+            run.retry(
+                args.stage,
+                dry_run=args.dry_run,
+                skip_script=args.skip_script,
+                lost=args.lost,
+            ),
+        )
     return 0
 
 
@@ -426,10 +426,10 @@ def cmd_cancel(args: argparse.Namespace) -> int:
     Returns:
         int: 0 on success
     """
-    run = ModelRun.load(Path(args.root))
-    canceled = run.cancel(dry_run=args.dry_run)
-    if canceled and not args.dry_run:
-        print(f"Canceled: {', '.join(canceled)}")
+    with ModelRun.update(Path(args.root)) as run:
+        canceled = run.cancel(dry_run=args.dry_run)
+        if canceled and not args.dry_run:
+            print(f"Canceled: {', '.join(canceled)}")
 
     return 0
 
@@ -443,14 +443,14 @@ def cmd_clean(args: argparse.Namespace) -> int:
     Returns:
         int: 0 on success
     """
-    run = ModelRun.load(Path(args.root))
-
-    targets = run.clean(
-        stages=args.stages,
-        include_archive=args.include_archive,
-        cancel=args.cancel,
-        dry_run=True,
-    )
+    with ModelRun.update(Path(args.root)) as run:
+        targets = run.clean(
+            stages=args.stages,
+            include_archive=args.include_archive,
+            cancel=args.cancel,
+            dry_run=True,
+        )
+        plan = run.clean_plan(targets) if targets and not args.dry_run else None
 
     if not targets:
         print("Nothing to clean")
@@ -485,12 +485,14 @@ def cmd_clean(args: argparse.Namespace) -> int:
             print("Nothing deleted")
             return 0
 
-    run.clean(
-        stages=args.stages,
-        include_archive=args.include_archive,
-        cancel=args.cancel,
-        dry_run=False,
-    )
+    with ModelRun.update(Path(args.root)) as run:
+        run.clean(
+            stages=args.stages,
+            include_archive=args.include_archive,
+            cancel=args.cancel,
+            dry_run=False,
+            expected_plan=plan,
+        )
 
     print(f"Cleaned {len(targets)} files and directories.")
     return 0

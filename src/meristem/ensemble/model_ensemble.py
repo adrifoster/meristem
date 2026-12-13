@@ -208,10 +208,13 @@ class Ensemble:
 
         self._check_param_files(pending)
 
+        def submit_member(member: str) -> str | None:
+            with ModelRun.update(self._member_root(member)) as run:
+                return run.submit(dry_run=dry_run)
+
         with redirect_stdout(io.StringIO()):
-            job_ids, errors = _for_each_member(
-                pending, lambda member: runs[member].submit(dry_run=dry_run)
-            )
+            submitted, errors = _for_each_member(pending, submit_member)
+        job_ids = {member: job_id for member, job_id in submitted.items() if job_id}
         if dry_run:
             print(
                 f"{self.config.ensemble_id}: dry run, wrote job scripts for "
@@ -279,9 +282,19 @@ class Ensemble:
 
         def _retry(member: str) -> str | None:
             name, was_lost = to_retry[member]
-            return runs[member].retry(
-                name, dry_run=dry_run, skip_script=skip_script, lost=was_lost
-            )
+            with ModelRun.update(self._member_root(member)) as run:
+                if (
+                    failed
+                    and not was_lost
+                    and not any(
+                        s.config.name == name and s.state.status == StageStatus.FAILED
+                        for s in run.stages
+                    )
+                ):
+                    raise ValueError(f"Stage {name!r} is no longer failed.")
+                return run.retry(
+                    name, dry_run=dry_run, skip_script=skip_script, lost=was_lost
+                )
 
         job_ids, errors = _for_each_member(list(to_retry), _retry)
         _raise_member_errors(self.config.ensemble_id, "retry", errors, len(to_retry))
@@ -308,11 +321,13 @@ class Ensemble:
             dict[str, list[str]]: dictionary with member: job_ids
         """
         selected = self._select_members(members)
+
+        def cancel_member(member: str) -> list[str]:
+            with ModelRun.update(self._member_root(member)) as run:
+                return run.cancel(dry_run=dry_run)
+
         with redirect_stdout(io.StringIO()):
-            results, errors = _for_each_member(
-                selected,
-                lambda member: self.member_run(member).cancel(dry_run=dry_run),
-            )
+            results, errors = _for_each_member(selected, cancel_member)
         job_ids = {member: ids for member, ids in results.items() if ids}
 
         if job_ids:
@@ -418,12 +433,13 @@ class Ensemble:
         targets = []
         with redirect_stdout(io.StringIO()):
             for member in selected:
-                targets += self.member_run(member).clean(
-                    stages=run_stages,
-                    include_archive=include_archive,
-                    cancel=cancel,
-                    dry_run=False,
-                )
+                with ModelRun.update(self._member_root(member)) as run:
+                    targets += run.clean(
+                        stages=run_stages,
+                        include_archive=include_archive,
+                        cancel=cancel,
+                        dry_run=False,
+                    )
         for path in own:
             path.unlink(missing_ok=True)
         targets += own
@@ -696,7 +712,10 @@ class Ensemble:
 
     def member_run(self, member: str) -> ModelRun:
         """Load one member's ModelRun"""
-        return ModelRun.load(self.root / "members" / member)
+        return ModelRun.load(self._member_root(member))
+
+    def _member_root(self, member: str) -> Path:
+        return self.root / "members" / member
 
     def save(self):
         """Atomically write current state to ``<root>/ensemble_state.json``.

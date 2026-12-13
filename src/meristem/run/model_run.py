@@ -10,7 +10,9 @@ import re
 import shlex
 import shutil
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
 
 from jinja2 import Environment, FileSystemLoader
 import yaml
@@ -27,6 +29,7 @@ from meristem.utils import (
 )
 from .scheduler import DEFAULT_SCHEDULER, JobState, Scheduler, get_scheduler
 from .stages import Stage, StageConfig, StageStatus
+from .state_lock import lock_run
 
 # templates dir
 _TEMPLATES = Path(__file__).parent / "templates"
@@ -72,6 +75,38 @@ _REQUIRED_CONFIG_KEYS = frozenset({"root", "stages"})
 # NCAR's qstat wrapper (qstat-cache) serves a snapshot that lags by minutes, so
 # a just-submitted job isn't in it yet
 _UNKNOWN_GRACE_SECONDS = 600
+
+
+type FileIdentity = tuple[int, int, int]
+
+
+def _file_identity(path: Path) -> FileIdentity:
+    """Identify the directory or directory entry, including a link itself."""
+    info = path.lstat()
+    # Windows provides creation time; use inode change time elsewhere to
+    # conservatively invalidate plans if directory entries have changed.
+    stamp = getattr(info, "st_birthtime_ns", info.st_ctime_ns)
+    return info.st_dev, info.st_ino, stamp
+
+
+@dataclass(frozen=True)
+class CleanPlan:
+    """Run identity and the exact paths authorised at confirmation."""
+
+    root: FileIdentity
+    state: FileIdentity
+    targets: dict[Path, FileIdentity]
+
+
+def _existing_state_path(root: Path) -> Path:
+    """Return the state path for an initialised run."""
+    path = root / _STATE_FILE
+    if not path.exists():
+        raise FileNotFoundError(
+            f"No state file found at {path}. "
+            "Has this run been initialised with ModelRun.create()?"
+        )
+    return path
 
 
 class ModelRun:  # pylint: disable=too-many-instance-attributes
@@ -248,12 +283,7 @@ class ModelRun:  # pylint: disable=too-many-instance-attributes
             FileNotFoundError: if no state file exists at root
         """
         root = Path(root)
-        state_path = root / _STATE_FILE
-        if not state_path.exists():
-            raise FileNotFoundError(
-                f"No state file found at {state_path}. "
-                "Has this run been initialised with ModelRun.create()?"
-            )
+        state_path = _existing_state_path(root)
 
         state = json.loads(state_path.read_text(encoding="utf-8"))
 
@@ -269,6 +299,19 @@ class ModelRun:  # pylint: disable=too-many-instance-attributes
             scheduler=scheduler
             or get_scheduler(state.get("scheduler", DEFAULT_SCHEDULER)),
         )
+
+    @classmethod
+    @contextmanager
+    def update(cls, root: Path | str) -> Iterator[ModelRun]:
+        """Load fresh state under the run lock and hold it while it is changed.
+
+        The caller uses normal ModelRun methods to write the state. The lock
+        is released when the context exits, including on error or process exit.
+        """
+        root = Path(root).resolve()
+        _existing_state_path(root)
+        with lock_run(root):
+            yield cls.load(root)
 
     def save(self):
         """Atomically write current state to ``<root>/run_state.json``.
@@ -976,12 +1019,22 @@ class ModelRun:  # pylint: disable=too-many-instance-attributes
 
         return to_cancel
 
+    def clean_plan(self, targets: Collection[Path]) -> CleanPlan:
+        """Capture what a clean preview is about to ask permission to delete."""
+        return CleanPlan(
+            root=_file_identity(self.root),
+            state=_file_identity(self.root / _STATE_FILE),
+            targets={path: _file_identity(path) for path in targets},
+        )
+
     def clean(
         self,
         stages: list[str] | None = None,
         include_archive: bool = False,
         cancel: bool = False,
         dry_run: bool = False,
+        *,
+        expected_plan: CleanPlan | None = None,
     ) -> list[Path]:
         """Clean (delete) directories and paths associated with input stages
         (or all if None supplied)
@@ -1027,6 +1080,18 @@ class ModelRun:  # pylint: disable=too-many-instance-attributes
         targets = self._clean_targets(stages, include_archive)
         if dry_run:
             return targets
+
+        if expected_plan is not None:
+            current_plan = self.clean_plan(targets)
+            if (
+                current_plan.root != expected_plan.root
+                or current_plan.state != expected_plan.state
+            ):
+                raise ValueError("Run changed since the clean preview; rerun clean.")
+            if current_plan.targets != expected_plan.targets:
+                raise ValueError(
+                    "Clean targets changed since the preview; rerun clean."
+                )
 
         if active:
             self.cancel()
