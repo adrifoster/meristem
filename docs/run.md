@@ -206,6 +206,18 @@ without calling `qsub`. A dry run doesn't change the run's state, so you can fol
 
 Add `--debug` to any command to show the full traceback on errors.
 
+Commands that update an existing run hold a per-run lock from loading
+`run_state.json` through saving it. A setup job's callbacks wait for a
+submission to record its attempt before they inspect the state. Ensemble
+commands share the same locks for individual members. Python callers can use
+`with ModelRun.update(root) as run:` around a load–modify–save sequence.
+
+The operating system releases the lock if the process exits. This protects
+cooperating processes on the same machine and local filesystem. It does not
+guarantee locking on shared filesystems across nodes. If a process dies after
+the scheduler accepts a job but before the job ID is saved, the local lock
+cannot roll back that submission or guarantee exactly-once scheduling.
+
 ### Lost stages
 
 A stage is **lost** when the state file says `submitted` but no job in PBS will ever change

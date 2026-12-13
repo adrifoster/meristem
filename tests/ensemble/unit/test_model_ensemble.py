@@ -615,6 +615,14 @@ def submit_ensemble(created_ensemble, fake_scheduler, monkeypatch) -> Ensemble:
     return created_ensemble
 
 
+@pytest.fixture
+def offline_ensemble(ready_config_dict, fake_scheduler, monkeypatch) -> Ensemble:
+    """Create member state with no external base-case or scheduler calls."""
+    monkeypatch.setattr(Ensemble, "_check_base_case", lambda _ensemble: None)
+    monkeypatch.setattr(model_run, "get_scheduler", lambda _name: fake_scheduler)
+    return Ensemble.create(ready_config_dict)
+
+
 def _first_status(ensemble: Ensemble, member: str) -> StageStatus:
     """Status of a member's first stage, as saved on disk"""
     return _member_run(ensemble, member).stages[0].state.status
@@ -638,6 +646,23 @@ def test_submit_all_pending_members(submit_ensemble, fake_scheduler):
         state = _member_run(submit_ensemble, member).stages[0].state
         assert state.status is StageStatus.SUBMITTED
         assert state.job_id == job_id
+
+
+def test_submit_reloads_member_after_preflight(
+    offline_ensemble, fake_scheduler, monkeypatch
+):
+    """Another writer can submit a member after this command selected it."""
+    check_files = offline_ensemble._check_param_files
+
+    def check_then_submit(members):
+        check_files(members)
+        _member_run(offline_ensemble, MEMBERS[0]).submit()
+
+    monkeypatch.setattr(offline_ensemble, "_check_param_files", check_then_submit)
+
+    assert offline_ensemble.submit(limit=1) == {}
+    assert len(fake_scheduler.submitted) == 1
+    assert _member_run(offline_ensemble, MEMBERS[0]).stages[0].state.attempts == 1
 
 
 @pytest.mark.parametrize(
@@ -792,6 +817,27 @@ def retry_calls(monkeypatch) -> list[tuple]:
 
     monkeypatch.setattr(ModelRun, "retry", _retry)
     return calls
+
+
+def test_retry_failed_rechecks_member_after_preflight(
+    offline_ensemble, retry_calls, monkeypatch
+):
+    """A member that left FAILED is no longer a candidate for --failed."""
+    _set_first_status(offline_ensemble, MEMBERS[0], StageStatus.FAILED)
+    check_files = offline_ensemble._check_param_files
+
+    def check_then_change_status(members):
+        check_files(members)
+        _set_first_status(offline_ensemble, MEMBERS[0], StageStatus.SUBMITTED)
+
+    monkeypatch.setattr(
+        offline_ensemble, "_check_param_files", check_then_change_status
+    )
+
+    with pytest.raises(RuntimeError, match="no longer failed"):
+        offline_ensemble.retry(failed=True)
+    assert not retry_calls
+    assert _first_status(offline_ensemble, MEMBERS[0]) is StageStatus.SUBMITTED
 
 
 @pytest.fixture

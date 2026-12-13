@@ -10,7 +10,8 @@ import re
 import shlex
 import shutil
 from collections import Counter
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
 
 from jinja2 import Environment, FileSystemLoader
 import yaml
@@ -27,6 +28,7 @@ from meristem.utils import (
 )
 from .scheduler import DEFAULT_SCHEDULER, JobState, Scheduler, get_scheduler
 from .stages import Stage, StageConfig, StageStatus
+from .state_lock import lock_run
 
 # templates dir
 _TEMPLATES = Path(__file__).parent / "templates"
@@ -72,6 +74,17 @@ _REQUIRED_CONFIG_KEYS = frozenset({"root", "stages"})
 # NCAR's qstat wrapper (qstat-cache) serves a snapshot that lags by minutes, so
 # a just-submitted job isn't in it yet
 _UNKNOWN_GRACE_SECONDS = 600
+
+
+def _existing_state_path(root: Path) -> Path:
+    """Return the state path for an initialised run."""
+    path = root / _STATE_FILE
+    if not path.exists():
+        raise FileNotFoundError(
+            f"No state file found at {path}. "
+            "Has this run been initialised with ModelRun.create()?"
+        )
+    return path
 
 
 class ModelRun:  # pylint: disable=too-many-instance-attributes
@@ -248,12 +261,7 @@ class ModelRun:  # pylint: disable=too-many-instance-attributes
             FileNotFoundError: if no state file exists at root
         """
         root = Path(root)
-        state_path = root / _STATE_FILE
-        if not state_path.exists():
-            raise FileNotFoundError(
-                f"No state file found at {state_path}. "
-                "Has this run been initialised with ModelRun.create()?"
-            )
+        state_path = _existing_state_path(root)
 
         state = json.loads(state_path.read_text(encoding="utf-8"))
 
@@ -269,6 +277,19 @@ class ModelRun:  # pylint: disable=too-many-instance-attributes
             scheduler=scheduler
             or get_scheduler(state.get("scheduler", DEFAULT_SCHEDULER)),
         )
+
+    @classmethod
+    @contextmanager
+    def update(cls, root: Path | str) -> Iterator[ModelRun]:
+        """Load fresh state under the run lock and hold it while it is changed.
+
+        The caller uses normal ModelRun methods to write the state. The lock
+        is released when the context exits, including on error or process exit.
+        """
+        root = Path(root).resolve()
+        _existing_state_path(root)
+        with lock_run(root):
+            yield cls.load(root)
 
     def save(self):
         """Atomically write current state to ``<root>/run_state.json``.

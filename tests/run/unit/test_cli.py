@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, call
 
@@ -42,7 +43,11 @@ def mock_run(mocker):
 
 @pytest.fixture
 def mock_load(mocker, mock_run):
-    """Patch ModelRun.load to return mock_run."""
+    """Isolate handler tests from real state loads and locks."""
+    mocker.patch("meristem.run.model_run._existing_state_path")
+    mocker.patch(
+        "meristem.run.model_run.lock_run", side_effect=lambda _root: nullcontext()
+    )
     return mocker.patch("meristem.run.cli.ModelRun.load", return_value=mock_run)
 
 
@@ -226,7 +231,7 @@ def test_submit_calls_submit(mock_run, capsys, dry_run):
 def test_submit_loads_run_from_root(mock_load):
     """Test that the run is loaded from --root"""
     main(["submit", "--root", "/tmp/run"])
-    assert str(mock_load.call_args.args[0]) == "/tmp/run"
+    assert mock_load.call_args.args[0] == Path("/tmp/run").resolve()
 
 
 @pytest.mark.usefixtures("mock_load")
