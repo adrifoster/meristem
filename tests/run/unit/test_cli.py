@@ -495,10 +495,14 @@ def _no_input(_prompt=""):
     raise AssertionError("input() should not be called")
 
 
-def _clean_call(dry_run, stages=None, include_archive=False, cancel=False):
+def _clean_call(dry_run, stages=None, include_archive=False, cancel=False, **kwargs):
     """The call cmd_clean should make to ModelRun.clean"""
     return call(
-        stages=stages, include_archive=include_archive, cancel=cancel, dry_run=dry_run
+        stages=stages,
+        include_archive=include_archive,
+        cancel=cancel,
+        dry_run=dry_run,
+        **kwargs,
     )
 
 
@@ -553,7 +557,9 @@ def test_clean_confirmed_deletes(mock_clean_run, monkeypatch, capsys, answer):
     assert main(CLEAN_ARGV) == 0
     assert mock_clean_run.clean.call_args_list == [
         _clean_call(dry_run=True),
-        _clean_call(dry_run=False),
+        _clean_call(
+            dry_run=False, expected_plan=mock_clean_run.clean_plan.return_value
+        ),
     ]
     assert "Cleaned 2" in capsys.readouterr().out
 
@@ -567,7 +573,11 @@ def test_clean_yes_skips_prompt(mock_clean_run, monkeypatch):
     options = {"stages": ["spinup_ad"], "include_archive": True}
     assert mock_clean_run.clean.call_args_list == [
         _clean_call(dry_run=True, **options),
-        _clean_call(dry_run=False, **options),
+        _clean_call(
+            dry_run=False,
+            expected_plan=mock_clean_run.clean_plan.return_value,
+            **options,
+        ),
     ]
 
 

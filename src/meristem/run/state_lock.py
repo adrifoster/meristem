@@ -4,16 +4,35 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import os
 from pathlib import Path
+from threading import local
+
+_held_runs = local()
+_WAIT_ACQUIRED = 0x00000000
+_WAIT_ABANDONED = 0x00000080
+_WAIT_TIMEOUT = 0x00000102
 
 
 @contextmanager
 def lock_run(root: Path) -> Iterator[None]:
     """Lock a run without leaving a file in the directory clean can remove."""
-    if os.name == "nt":
-        with _windows_lock(root):
-            yield
-        return
+    key = (os.getpid(), root)
+    held = getattr(_held_runs, "keys", None)
+    if held is None:
+        held = _held_runs.keys = set()
+    if key in held:
+        raise RuntimeError(f"This thread is already updating run {root}")
 
+    held.add(key)
+    try:
+        acquire = _windows_lock if os.name == "nt" else _posix_lock
+        with acquire(root):
+            yield
+    finally:
+        held.remove(key)
+
+
+@contextmanager
+def _posix_lock(root: Path) -> Iterator[None]:
     import fcntl  # pylint: disable=import-outside-toplevel
 
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
@@ -48,15 +67,15 @@ def _windows_lock(root: Path) -> Iterator[None]:
     kernel.CloseHandle.restype = wintypes.BOOL
 
     key = sha256(os.fsencode(os.path.normcase(root.resolve()))).hexdigest()
-    handle = kernel.CreateMutexW(None, False, fr"Global\meristem-run-{key}")
+    handle = kernel.CreateMutexW(None, False, rf"Global\meristem-run-{key}")
     if not handle:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
         while True:
             result = kernel.WaitForSingleObject(handle, 250)
-            if result != 258:  # WAIT_TIMEOUT; a short wait keeps Ctrl+C responsive
+            if result != _WAIT_TIMEOUT:  # a short wait keeps Ctrl+C responsive
                 break
-        if result not in (0, 128):  # WAIT_OBJECT_0, WAIT_ABANDONED (owner died)
+        if result not in (_WAIT_ACQUIRED, _WAIT_ABANDONED):
             raise ctypes.WinError(ctypes.get_last_error())
         try:
             yield

@@ -283,9 +283,13 @@ class Ensemble:
         def _retry(member: str) -> str | None:
             name, was_lost = to_retry[member]
             with ModelRun.update(self._member_root(member)) as run:
-                if failed and not was_lost and not any(
-                    s.config.name == name and s.state.status == StageStatus.FAILED
-                    for s in run.stages
+                if (
+                    failed
+                    and not was_lost
+                    and not any(
+                        s.config.name == name and s.state.status == StageStatus.FAILED
+                        for s in run.stages
+                    )
                 ):
                     raise ValueError(f"Stage {name!r} is no longer failed.")
                 return run.retry(

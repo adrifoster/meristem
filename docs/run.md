@@ -210,13 +210,21 @@ Commands that update an existing run hold a per-run lock from loading
 `run_state.json` through saving it. A setup job's callbacks wait for a
 submission to record its attempt before they inspect the state. Ensemble
 commands share the same locks for individual members. Python callers can use
-`with ModelRun.update(root) as run:` around a load–modify–save sequence.
+`with ModelRun.update(root) as run:` around a load–modify–save sequence. Nesting an update for the same run in the same
+thread raises an error. The run clean command checks the run and every target
+again after confirmation. If either changed, rerun clean to see the new preview.
 
 The operating system releases the lock if the process exits. This protects
 cooperating processes on the same machine and local filesystem. It does not
 guarantee locking on shared filesystems across nodes. If a process dies after
 the scheduler accepts a job but before the job ID is saved, the local lock
-cannot roll back that submission or guarantee exactly-once scheduling.
+cannot roll back that submission or guarantee exactly-once scheduling. A
+scheduler submission must return without waiting for its callbacks to finish,
+because those callbacks wait for the submitting command to release the lock.
+
+The local POSIX lock is on the run directory. The Windows adapter uses a named
+mutex keyed by the resolved run path. The adapter serializes local updates on
+Windows, while the job scripts and PBS workflow remain intended for POSIX.
 
 ### Lost stages
 

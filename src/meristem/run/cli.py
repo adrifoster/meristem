@@ -443,14 +443,14 @@ def cmd_clean(args: argparse.Namespace) -> int:
     Returns:
         int: 0 on success
     """
-    run = ModelRun.load(Path(args.root))
-
-    targets = run.clean(
-        stages=args.stages,
-        include_archive=args.include_archive,
-        cancel=args.cancel,
-        dry_run=True,
-    )
+    with ModelRun.update(Path(args.root)) as run:
+        targets = run.clean(
+            stages=args.stages,
+            include_archive=args.include_archive,
+            cancel=args.cancel,
+            dry_run=True,
+        )
+        plan = run.clean_plan(targets) if targets and not args.dry_run else None
 
     if not targets:
         print("Nothing to clean")
@@ -491,6 +491,7 @@ def cmd_clean(args: argparse.Namespace) -> int:
             include_archive=args.include_archive,
             cancel=args.cancel,
             dry_run=False,
+            expected_plan=plan,
         )
 
     print(f"Cleaned {len(targets)} files and directories.")

@@ -12,6 +12,7 @@ import shutil
 from collections import Counter
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 
 from jinja2 import Environment, FileSystemLoader
 import yaml
@@ -74,6 +75,27 @@ _REQUIRED_CONFIG_KEYS = frozenset({"root", "stages"})
 # NCAR's qstat wrapper (qstat-cache) serves a snapshot that lags by minutes, so
 # a just-submitted job isn't in it yet
 _UNKNOWN_GRACE_SECONDS = 600
+
+
+type FileIdentity = tuple[int, int, int]
+
+
+def _file_identity(path: Path) -> FileIdentity:
+    """Identify the directory or directory entry, including a link itself."""
+    info = path.lstat()
+    # Windows provides creation time; use inode change time elsewhere to
+    # conservatively invalidate plans if directory entries have changed.
+    stamp = getattr(info, "st_birthtime_ns", info.st_ctime_ns)
+    return info.st_dev, info.st_ino, stamp
+
+
+@dataclass(frozen=True)
+class CleanPlan:
+    """Run identity and the exact paths authorised at confirmation."""
+
+    root: FileIdentity
+    state: FileIdentity
+    targets: dict[Path, FileIdentity]
 
 
 def _existing_state_path(root: Path) -> Path:
@@ -997,12 +1019,22 @@ class ModelRun:  # pylint: disable=too-many-instance-attributes
 
         return to_cancel
 
+    def clean_plan(self, targets: Collection[Path]) -> CleanPlan:
+        """Capture what a clean preview is about to ask permission to delete."""
+        return CleanPlan(
+            root=_file_identity(self.root),
+            state=_file_identity(self.root / _STATE_FILE),
+            targets={path: _file_identity(path) for path in targets},
+        )
+
     def clean(
         self,
         stages: list[str] | None = None,
         include_archive: bool = False,
         cancel: bool = False,
         dry_run: bool = False,
+        *,
+        expected_plan: CleanPlan | None = None,
     ) -> list[Path]:
         """Clean (delete) directories and paths associated with input stages
         (or all if None supplied)
@@ -1048,6 +1080,18 @@ class ModelRun:  # pylint: disable=too-many-instance-attributes
         targets = self._clean_targets(stages, include_archive)
         if dry_run:
             return targets
+
+        if expected_plan is not None:
+            current_plan = self.clean_plan(targets)
+            if (
+                current_plan.root != expected_plan.root
+                or current_plan.state != expected_plan.state
+            ):
+                raise ValueError("Run changed since the clean preview; rerun clean.")
+            if current_plan.targets != expected_plan.targets:
+                raise ValueError(
+                    "Clean targets changed since the preview; rerun clean."
+                )
 
         if active:
             self.cancel()

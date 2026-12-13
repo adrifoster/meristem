@@ -171,3 +171,99 @@ def test_whole_cli_clean_allows_reusing_the_root(tmp_path):
         assert _receive(result) == 0
     assert not state.parent.exists()
     assert _make_run(state.parent, submitted=False).is_file()
+
+
+def test_clean_refuses_recreated_run_after_confirmation(tmp_path, monkeypatch, capsys):
+    """Confirmation must not approve a different run at the same path."""
+    root = tmp_path / "run"
+    state = _make_run(root, submitted=False)
+    sentinel = root / "demo_stage.log"
+    sentinel.write_text("original fixture", encoding="utf-8")
+
+    def replace_run(_prompt):
+        root.rename(tmp_path / "original")
+        _make_run(root, submitted=False)
+        sentinel.write_text("replacement fixture", encoding="utf-8")
+        return "y"
+
+    monkeypatch.setattr("builtins.input", replace_run)
+    monkeypatch.setattr(
+        "meristem.run.model_run.get_scheduler", lambda _: _Scheduler(lambda: None)
+    )
+    assert main(["clean", "--root", str(root)]) == 1
+    assert "changed" in capsys.readouterr().err
+    assert state.is_file()
+    assert sentinel.read_text(encoding="utf-8") == "replacement fixture"
+
+
+def test_clean_refuses_different_target_after_confirmation(
+    tmp_path, monkeypatch, capsys
+):
+    """RUNDIR changes must be caught with the final destructive plan."""
+    root = tmp_path / "run"
+    state = _make_run(root, submitted=False)
+    case = root / "stage"
+    case.mkdir()
+    (case / "xmlquery").touch()
+    before = tmp_path / "one" / "stage" / "out"
+    after = tmp_path / "two" / "stage" / "out"
+    for target in (before, after):
+        target.mkdir(parents=True)
+        (target / "sentinel").write_text("keep", encoding="utf-8")
+    current = before
+
+    def confirm_after_change(_prompt):
+        nonlocal current
+        current = after
+        return "y"
+
+    monkeypatch.setattr("meristem.run.model_run.run_command", lambda *_: str(current))
+    monkeypatch.setattr("builtins.input", confirm_after_change)
+    monkeypatch.setattr(
+        "meristem.run.model_run.get_scheduler", lambda _: _Scheduler(lambda: None)
+    )
+    assert main(["clean", "--root", str(root)]) == 1
+    assert "targets changed" in capsys.readouterr().err
+    assert state.is_file()
+    assert (before / "sentinel").is_file()
+    assert (after / "sentinel").is_file()
+
+
+def _attempt_nested_update(root, other, notify):
+    with patch(
+        "meristem.run.model_run.get_scheduler",
+        return_value=_Scheduler(lambda: None),
+    ):
+        try:
+            with ModelRun.update(root):
+                with ModelRun.update(other):
+                    notify.send("independent")
+                with ModelRun.update(root / ".." / root.name):
+                    notify.send("unexpected nesting")
+        except RuntimeError as exc:
+            notify.send(str(exc))
+        with ModelRun.update(root):
+            notify.send("reacquired")
+
+
+def test_same_thread_reentry_fails_promptly_and_allows_reacquisition(tmp_path):
+    """Exercise the actual OS lock in a process with bounded cleanup."""
+    first = _make_run(tmp_path / "one", submitted=False)
+    second = _make_run(tmp_path / "two", submitted=False)
+    ctx = multiprocessing.get_context("spawn")
+    receive, send = ctx.Pipe(duplex=False)
+    process = ctx.Process(
+        target=_attempt_nested_update, args=(first.parent, second.parent, send)
+    )
+    process.start()
+    send.close()
+    try:
+        assert _receive(receive) == "independent"
+        assert "already updating" in _receive(receive)
+        assert _receive(receive) == "reacquired"
+    finally:
+        process.join(timeout=1)
+        if process.is_alive():
+            process.kill()
+            process.join(timeout=5)
+        receive.close()
